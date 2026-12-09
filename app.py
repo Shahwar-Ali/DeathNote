@@ -135,14 +135,16 @@ STYLE_PROMPTS = {
 # Helpers
 # ----------------------------------------------------------------------------
 def get_api_key() -> str:
-    """Priority: sidebar box > Streamlit secrets > environment variable."""
-    key = st.sidebar.text_input("🔑 Gemini API Key", type="password")
-    if key:
-        return key
-    try:
-        return st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        return os.environ.get("GEMINI_API_KEY", "")
+    """Read the key from Streamlit Secrets (or an environment variable). No input box."""
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        try:
+            if st.secrets[name]:
+                return st.secrets[name]
+        except Exception:
+            pass
+        if os.environ.get(name):
+            return os.environ[name]
+    return ""
 
 
 def generate(client, model, contents, system=None, json_mode=False, temperature=0.3, low_res=False) -> str:
@@ -387,7 +389,7 @@ st.markdown(
 )
 
 if not api_key:
-    st.info("👈 Enter your Gemini API key in the control panel to power up the system.")
+    st.error("API key not found. In Streamlit go to Settings → Secrets and add: GEMINI_API_KEY = \"your-key\"")
     st.stop()
 
 client = genai.Client(api_key=api_key)
