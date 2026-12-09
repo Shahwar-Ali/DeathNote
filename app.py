@@ -147,25 +147,77 @@ def get_api_key() -> str:
     return ""
 
 
+PREFERRED_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+SKIP_WORDS = ("tts", "image", "embedding", "live", "audio", "robotics", "computer", "imagen", "veo")
+
+
+def available_models(client):
+    """Ask the API which models this key can use (cached per session)."""
+    if "avail" not in st.session_state:
+        names = []
+        try:
+            for m in client.models.list():
+                if "generateContent" in (getattr(m, "supported_actions", None) or []):
+                    names.append(m.name.replace("models/", ""))
+        except Exception:
+            pass
+        st.session_state.avail = names
+    return st.session_state.avail
+
+
+def model_order(client, choice):
+    """Models to try, best first. 'Auto' = best available; otherwise the chosen model first."""
+    avail = available_models(client)
+    ordered = [m for m in PREFERRED_MODELS if m in avail] if avail else list(PREFERRED_MODELS)
+    extras = sorted(
+        (m for m in avail
+         if m.startswith("gemini-") and ("flash" in m or "pro" in m)
+         and m not in ordered and not any(w in m for w in SKIP_WORDS)),
+        reverse=True,
+    )
+    order = ordered + extras
+    if choice and choice != "Auto":
+        order = [choice] + [m for m in order if m != choice]
+    last_ok = st.session_state.get("last_ok")
+    if last_ok in order and (not choice or choice == "Auto"):
+        order = [last_ok] + [m for m in order if m != last_ok]
+    return order or list(PREFERRED_MODELS)
+
+
 def generate(client, model, contents, system=None, json_mode=False, temperature=0.3, low_res=False) -> str:
+    """Try models one by one: if one is retired, over quota or overloaded, use the next."""
     config = types.GenerateContentConfig(
         system_instruction=system,
         temperature=temperature,
         response_mime_type="application/json" if json_mode else None,
         media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW if low_res else None,
     )
-    for attempt in range(4):
-        try:
-            response = client.models.generate_content(model=model, contents=contents, config=config)
-            return response.text or ""
-        except Exception as e:  # retry on rate limit / overload
-            msg = str(e)
-            retryable = any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
-            if attempt < 3 and retryable:
-                time.sleep(15 * (attempt + 1))
-                continue
-            raise
-    return ""
+    order = model_order(client, model)
+    last_error = None
+    for round_ in range(2):
+        busy = False
+        for name in order:
+            try:
+                response = client.models.generate_content(model=name, contents=contents, config=config)
+                st.session_state.last_ok = name
+                return response.text or ""
+            except Exception as e:
+                last_error = e
+                msg = str(e)
+                if any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+                    busy = True
+        if busy and round_ == 0:
+            time.sleep(30)  # everything was busy / rate limited: wait once and retry
+            continue
+        break
+    raise last_error
 
 
 def parse_json(text: str):
@@ -357,7 +409,7 @@ def render_message(m):
 # ----------------------------------------------------------------------------
 st.sidebar.markdown("## 🛰️ CONTROL PANEL")
 api_key = get_api_key()
-model = st.sidebar.text_input("🧠 Model", value="gemini-2.5-flash")
+model = st.sidebar.selectbox("🧠 Model", ["Auto"] + PREFERRED_MODELS, help="Auto picks the best model that works for your key.")
 language = st.sidebar.selectbox("🌐 Output language", ["English", "Urdu", "Roman Urdu"])
 st.sidebar.divider()
 st.sidebar.markdown("### 📚 Your sources")
@@ -628,3 +680,6 @@ if page == "map":
                 st.error(f"Could not draw the graph: {e}")
             with st.expander("Show DOT code"):
                 st.code(st.session_state.dot)
+
+if st.session_state.get("last_ok"):
+    st.sidebar.caption(f"⚙️ Last model used: {st.session_state.last_ok}")
